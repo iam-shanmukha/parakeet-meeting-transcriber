@@ -1,0 +1,13 @@
+{
+  "input_device": "MacBook Pro Microphone",
+  "model": "mlx-community/parakeet-tdt-0.6b-v2",
+  "chunk_seconds": 3.0,
+  "overlap_seconds": 0.75,
+  "target_sample_rate": 16000,
+  "output_dir": "recordings",
+  "channels": null,
+  "full_retranscribe_on_stop": true,
+  "input_gain": 3.0,
+  "auto_gain_target_peak": 0.35,
+  "max_auto_gain": 8.0
+}
