@@ -17,6 +17,27 @@ Outputs are written into `recordings/YYYYMMDD_HHMMSS/`.
 - Python 3.12 virtualenv at `.venv/`
 - MLX audio stack installed in that env
 - `transcribe_meeting.py` as the main entrypoint
+- `run_meeting_transcriber.sh` as the repo-local launcher
+
+## Quick start
+
+Run from the repo root:
+
+```bash
+./run_meeting_transcriber.sh
+```
+
+List devices:
+
+```bash
+./run_meeting_transcriber.sh --list-devices
+```
+
+If you want a one-word local alias on your machine, add this to your shell config:
+
+```bash
+alias meetrec="/absolute/path/to/parakeet-meeting-transcriber/run_meeting_transcriber.sh"
+```
 
 ## One required macOS step for meeting audio
 
@@ -68,13 +89,13 @@ The key point is this:
 List devices:
 
 ```bash
-./transcribe_meeting.py --list-devices
+./run_meeting_transcriber.sh --list-devices
 ```
 
 Start a meeting capture:
 
 ```bash
-./transcribe_meeting.py
+./run_meeting_transcriber.sh
 ```
 
 Watch the live transcript in another terminal:
@@ -92,13 +113,13 @@ tail -f recordings/<session-folder>/transcript_snapshots.jsonl
 Optional explicit device:
 
 ```bash
-./transcribe_meeting.py --device "Meeting Aggregate"
+./run_meeting_transcriber.sh --device "Meeting Aggregate"
 ```
 
 Optional tuning:
 
 ```bash
-./transcribe_meeting.py --chunk-seconds 8 --overlap-seconds 1.5
+./run_meeting_transcriber.sh --chunk-seconds 8 --overlap-seconds 1.5
 ```
 
 Stop recording with `Ctrl+C`.
@@ -121,3 +142,10 @@ Each meeting directory includes:
 - On stop, the script also runs a full-file retranscription pass to improve completeness of the final transcript.
 - Speaker diarization is not included here. This setup captures all voices into one transcript.
 - If you only choose `MacBook Pro Microphone`, you will not capture remote participants. Use the aggregate device after BlackHole is installed.
+
+## Credits
+
+- NVIDIA for the original Parakeet ASR model family.
+- MLX Community for the Apple Silicon MLX-converted `parakeet-tdt-0.6b-v2` model.
+- `senstella/parakeet-mlx` for focused Parakeet-on-MLX work and examples.
+- `mlx-audio` for the MLX speech/audio runtime used by this implementation.
