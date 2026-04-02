@@ -9,5 +9,8 @@
   "full_retranscribe_on_stop": true,
   "input_gain": 3.0,
   "auto_gain_target_peak": 0.35,
-  "max_auto_gain": 8.0
+  "max_auto_gain": 8.0,
+  "ollama_minutes_enabled": true,
+  "ollama_model": "gemma-gen-8k",
+  "ollama_timeout_seconds": 180
 }

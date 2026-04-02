@@ -6,6 +6,8 @@ import json
 import os
 import queue
 import signal
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -24,6 +26,7 @@ from rich.text import Text
 
 
 DEFAULT_MODEL = "mlx-community/parakeet-tdt-0.6b-v2"
+DEFAULT_OLLAMA_MODEL = "gemma-gen-8k"
 DEFAULT_CONFIG_PATH = Path("meeting_config.json")
 DEFAULT_OUTPUT_DIR = Path("recordings")
 CONSOLE = Console()
@@ -42,6 +45,9 @@ class AppConfig:
     input_gain: float = 3.0
     auto_gain_target_peak: float = 0.35
     max_auto_gain: float = 8.0
+    ollama_minutes_enabled: bool = True
+    ollama_model: str = DEFAULT_OLLAMA_MODEL
+    ollama_timeout_seconds: int = 180
 
 
 def parse_args() -> argparse.Namespace:
@@ -98,6 +104,34 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=None,
         help="Base microphone gain before writing/transcribing. Default: 3.0",
+    )
+    parser.add_argument(
+        "--ollama-model",
+        default=None,
+        help=f"Local Ollama model used to rewrite the transcript into meeting minutes. Default: {DEFAULT_OLLAMA_MODEL}.",
+    )
+    parser.add_argument(
+        "--ollama-timeout",
+        type=int,
+        default=None,
+        help="Timeout in seconds for each Ollama generation call.",
+    )
+    parser.add_argument(
+        "--disable-ollama-minutes",
+        action="store_true",
+        help="Skip the Ollama post-processing step that generates meeting minutes.",
+    )
+    parser.add_argument(
+        "--rewrite-transcript",
+        type=Path,
+        default=None,
+        help="Rewrite an existing transcript text file into meeting minutes using the local Ollama model.",
+    )
+    parser.add_argument(
+        "--minutes-output",
+        type=Path,
+        default=None,
+        help="Optional output path for the rewritten meeting minutes text file.",
     )
     return parser.parse_args()
 
@@ -157,6 +191,12 @@ def merge_cli_overrides(config: AppConfig, args: argparse.Namespace) -> AppConfi
         config.output_dir = str(args.output_dir)
     if args.input_gain is not None:
         config.input_gain = args.input_gain
+    if args.ollama_model is not None:
+        config.ollama_model = args.ollama_model
+    if args.ollama_timeout is not None:
+        config.ollama_timeout_seconds = args.ollama_timeout
+    if args.disable_ollama_minutes:
+        config.ollama_minutes_enabled = False
     return config
 
 
@@ -258,6 +298,216 @@ def atomic_write_text(path: Path, content: str) -> None:
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     tmp_path.write_text(content, encoding="utf-8")
     os.replace(tmp_path, path)
+
+
+def split_text_for_llm(text: str, max_chars: int = 12_000, overlap_chars: int = 1_000) -> list[str]:
+    cleaned = " ".join(text.split())
+    if not cleaned:
+        return []
+    if len(cleaned) <= max_chars:
+        return [cleaned]
+
+    chunks: list[str] = []
+    start = 0
+    text_length = len(cleaned)
+    while start < text_length:
+        end = min(text_length, start + max_chars)
+        if end < text_length:
+            split_at = cleaned.rfind(" ", start + max_chars // 2, end)
+            if split_at > start:
+                end = split_at
+        chunks.append(cleaned[start:end].strip())
+        if end >= text_length:
+            break
+        start = max(0, end - overlap_chars)
+    return [chunk for chunk in chunks if chunk]
+
+
+def run_ollama_prompt(prompt: str, model: str, timeout_seconds: int) -> str:
+    ollama_bin = shutil.which("ollama")
+    if not ollama_bin:
+        raise RuntimeError("The `ollama` CLI was not found on PATH.")
+
+    try:
+        result = subprocess.run(
+            [ollama_bin, "run", model],
+            input=prompt,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=timeout_seconds,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            f"Ollama timed out after {timeout_seconds}s while using model {model!r}."
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        stderr = exc.stderr.strip() or exc.stdout.strip() or "unknown Ollama error"
+        raise RuntimeError(stderr) from exc
+
+    output = result.stdout.strip()
+    if not output:
+        raise RuntimeError(f"Ollama returned an empty response for model {model!r}.")
+    return output
+
+
+def build_chunk_summary_prompt(transcript_chunk: str, chunk_index: int, total_chunks: int) -> str:
+    return f"""You convert noisy speech-to-text output into factual meeting notes.
+
+Rules:
+- Use only details supported by the transcript chunk.
+- Do not invent speakers, owners, deadlines, or decisions.
+- If something is ambiguous, say "Unclear in transcript".
+- Keep the output concise.
+
+Return markdown with these sections:
+## Summary
+## Key Points
+## Decisions
+## Action Items
+## Open Questions
+
+This is chunk {chunk_index} of {total_chunks}.
+
+Transcript chunk:
+\"\"\"
+{transcript_chunk}
+\"\"\""""
+
+
+def build_final_minutes_prompt(chunk_notes: str) -> str:
+    return f"""You are preparing final meeting minutes from chunk-level notes.
+
+Rules:
+- Use only information found in the notes below.
+- Merge duplicate points.
+- Do not invent names, deadlines, or decisions.
+- If owners or dates are missing, say "Not specified".
+- Keep the final result useful and readable.
+
+Return markdown with exactly these sections:
+# Meeting Minutes
+## Executive Summary
+## Discussion Topics
+## Decisions Made
+## Action Items
+## Risks and Blockers
+## Open Questions
+
+Chunk notes:
+\"\"\"
+{chunk_notes}
+\"\"\""""
+
+
+def generate_meeting_minutes(transcript_text: str, model: str, timeout_seconds: int) -> tuple[str, int]:
+    chunks = split_text_for_llm(transcript_text)
+    if not chunks:
+        raise RuntimeError("Transcript is empty, so meeting minutes could not be generated.")
+
+    chunk_outputs: list[str] = []
+    total_chunks = len(chunks)
+    for index, chunk in enumerate(chunks, start=1):
+        CONSOLE.print(
+            f"[green]Generating meeting notes chunk {index}/{total_chunks} with Ollama model[/green] {model}"
+        )
+        chunk_outputs.append(
+            run_ollama_prompt(
+                build_chunk_summary_prompt(chunk, index, total_chunks),
+                model=model,
+                timeout_seconds=timeout_seconds,
+            )
+        )
+
+    chunk_notes = "\n\n".join(
+        f"Chunk {index} notes:\n{notes}" for index, notes in enumerate(chunk_outputs, start=1)
+    )
+
+    CONSOLE.print(f"[green]Synthesizing final meeting minutes with Ollama model[/green] {model}")
+    final_minutes = run_ollama_prompt(
+        build_final_minutes_prompt(chunk_notes),
+        model=model,
+        timeout_seconds=timeout_seconds,
+    )
+    return final_minutes, total_chunks
+
+
+def default_minutes_paths(transcript_path: Path, minutes_output: Path | None) -> tuple[Path, Path]:
+    if minutes_output is not None:
+        text_path = minutes_output
+    elif transcript_path.name == "transcript_final.txt":
+        text_path = transcript_path.with_name("meeting_minutes.txt")
+    else:
+        text_path = transcript_path.with_name(f"{transcript_path.stem}_meeting_minutes.txt")
+
+    if text_path.suffix:
+        json_path = text_path.with_suffix(".json")
+    else:
+        json_path = text_path.with_name(text_path.name + ".json")
+    return text_path, json_path
+
+
+def write_minutes_outputs(
+    *,
+    transcript_path: Path,
+    minutes_text: str,
+    minutes_chunk_count: int,
+    model: str,
+    minutes_txt_path: Path,
+    minutes_json_path: Path,
+    source_audio: Path | None = None,
+) -> None:
+    payload: dict[str, Any] = {
+        "text": minutes_text,
+        "source_transcript": str(transcript_path),
+        "model": model,
+        "chunk_count": minutes_chunk_count,
+        "finished_at": datetime.now().isoformat(),
+    }
+    if source_audio is not None:
+        payload["source_audio"] = str(source_audio)
+
+    atomic_write_text(minutes_txt_path, minutes_text + "\n")
+    atomic_write_text(
+        minutes_json_path,
+        json.dumps(payload, indent=2, ensure_ascii=False),
+    )
+
+
+def rewrite_existing_transcript(
+    transcript_path: Path,
+    *,
+    model: str,
+    timeout_seconds: int,
+    minutes_output: Path | None,
+) -> int:
+    if not transcript_path.exists():
+        raise RuntimeError(f"Transcript file was not found: {transcript_path}")
+    if not transcript_path.is_file():
+        raise RuntimeError(f"Transcript path is not a file: {transcript_path}")
+
+    transcript_text = transcript_path.read_text(encoding="utf-8").strip()
+    minutes_txt_path, minutes_json_path = default_minutes_paths(transcript_path, minutes_output)
+    minutes_txt_path.parent.mkdir(parents=True, exist_ok=True)
+    minutes_json_path.parent.mkdir(parents=True, exist_ok=True)
+
+    CONSOLE.print(f"[green]Rewriting transcript:[/green] {transcript_path}")
+    CONSOLE.print(f"[green]Meeting minutes model:[/green] {model}")
+    minutes_text, minutes_chunk_count = generate_meeting_minutes(
+        transcript_text=transcript_text,
+        model=model,
+        timeout_seconds=timeout_seconds,
+    )
+    write_minutes_outputs(
+        transcript_path=transcript_path,
+        minutes_text=minutes_text,
+        minutes_chunk_count=minutes_chunk_count,
+        model=model,
+        minutes_txt_path=minutes_txt_path,
+        minutes_json_path=minutes_json_path,
+    )
+    CONSOLE.print(f"[green]Meeting minutes:[/green] {minutes_txt_path}")
+    return 0
 
 
 def apply_input_gain(
@@ -582,6 +832,14 @@ def run(args: argparse.Namespace) -> int:
         print_devices()
         return 0
 
+    if args.rewrite_transcript is not None:
+        return rewrite_existing_transcript(
+            args.rewrite_transcript,
+            model=config.ollama_model,
+            timeout_seconds=config.ollama_timeout_seconds,
+            minutes_output=args.minutes_output,
+        )
+
     device, device_info = resolve_input_device(args.config, config)
     channels = config.channels or int(device_info["max_input_channels"])
     if channels <= 0:
@@ -598,6 +856,8 @@ def run(args: argparse.Namespace) -> int:
     transcript_snapshots_path = session_dir / "transcript_snapshots.jsonl"
     final_txt_path = session_dir / "transcript_final.txt"
     final_json_path = session_dir / "transcript_final.json"
+    minutes_txt_path = session_dir / "meeting_minutes.txt"
+    minutes_json_path = session_dir / "meeting_minutes.json"
 
     recorder = Recorder(
         device=device,
@@ -631,6 +891,8 @@ def run(args: argparse.Namespace) -> int:
         f"(sr={recorder.sample_rate}, channels={recorder.channels})"
     )
     CONSOLE.print(f"[green]Base input gain:[/green] {config.input_gain:.2f}x")
+    if config.ollama_minutes_enabled:
+        CONSOLE.print(f"[green]Meeting minutes model:[/green] {config.ollama_model}")
     CONSOLE.print("[green]Press Ctrl+C to stop the meeting recorder.[/green]")
     CONSOLE.print(f"[green]Live transcript:[/green] {transcript_txt_path}")
 
@@ -699,6 +961,27 @@ def run(args: argparse.Namespace) -> int:
 
     CONSOLE.print(f"[green]Meeting audio:[/green] {full_audio_path}")
     CONSOLE.print(f"[green]Final transcript:[/green] {final_txt_path}")
+    if config.ollama_minutes_enabled:
+        try:
+            minutes_text, minutes_chunk_count = generate_meeting_minutes(
+                transcript_text=final_text,
+                model=config.ollama_model,
+                timeout_seconds=config.ollama_timeout_seconds,
+            )
+            write_minutes_outputs(
+                transcript_path=final_txt_path,
+                minutes_text=minutes_text,
+                minutes_chunk_count=minutes_chunk_count,
+                model=config.ollama_model,
+                minutes_txt_path=minutes_txt_path,
+                minutes_json_path=minutes_json_path,
+                source_audio=full_audio_path,
+            )
+            CONSOLE.print(f"[green]Meeting minutes:[/green] {minutes_txt_path}")
+        except Exception as exc:
+            CONSOLE.print(
+                f"[yellow]Skipping meeting minutes generation because Ollama failed:[/yellow] {exc}"
+            )
     return 0
 
 

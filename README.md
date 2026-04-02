@@ -2,12 +2,15 @@
 
 This setup records a full local meeting audio track and transcribes it on the fly with `mlx-community/parakeet-tdt-0.6b-v2`, which is the Apple Silicon MLX conversion of NVIDIA's `nvidia/parakeet-tdt-0.6b-v2`.
 
+After the final transcript is written, the script can also pass that transcript through a local Ollama model, defaulting to `gemma-gen-8k`, to generate cleaner meeting minutes.
+
 ## What this gives you
 
 - A full WAV recording of the meeting.
 - A rolling transcript that updates while the meeting is happening.
 - A snapshot log of transcript state on every live update.
 - A final transcript when you stop the script with `Ctrl+C`.
+- A second-pass `meeting_minutes.txt` file generated locally through Ollama.
 - A simple device picker on first run that saves your preferred input device.
 
 Outputs are written into `recordings/YYYYMMDD_HHMMSS/`.
@@ -122,6 +125,30 @@ Optional tuning:
 ./run_meeting_transcriber.sh --chunk-seconds 8 --overlap-seconds 1.5
 ```
 
+Use a specific local Ollama model for the minutes pass:
+
+```bash
+./run_meeting_transcriber.sh --ollama-model gemma-gen-8k
+```
+
+Disable the Ollama minutes pass:
+
+```bash
+./run_meeting_transcriber.sh --disable-ollama-minutes
+```
+
+Rewrite an existing final transcript into meeting minutes:
+
+```bash
+./run_meeting_transcriber.sh --rewrite-transcript recordings/<session-folder>/transcript_final.txt
+```
+
+Write rewritten minutes to a custom path:
+
+```bash
+./run_meeting_transcriber.sh --rewrite-transcript recordings/<session-folder>/transcript_final.txt --minutes-output recordings/<session-folder>/minutes_custom.md
+```
+
 Stop recording with `Ctrl+C`.
 
 ## Saved files
@@ -134,14 +161,21 @@ Each meeting directory includes:
 - `transcript_snapshots.jsonl`
 - `transcript_final.txt`
 - `transcript_final.json`
+- `meeting_minutes.txt`
+- `meeting_minutes.json`
 
 ## Notes
 
 - The first model load will download the Parakeet MLX weights from Hugging Face.
 - The live transcript now updates in smaller chunks and snapshots every update to `transcript_snapshots.jsonl`.
 - On stop, the script also runs a full-file retranscription pass to improve completeness of the final transcript.
+- If Ollama is installed and running, the final transcript is chunked and passed through `gemma-gen-8k` to produce more meaningful meeting minutes.
 - Speaker diarization is not included here. This setup captures all voices into one transcript.
 - If you only choose `MacBook Pro Microphone`, you will not capture remote participants. Use the aggregate device after BlackHole is installed.
+
+## Buy Me a Chai
+
+If this project saves you time, buy me a chai.
 
 ## Credits
 
