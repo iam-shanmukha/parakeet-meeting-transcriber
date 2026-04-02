@@ -131,6 +131,27 @@ Use a specific local Ollama model for the minutes pass:
 ./run_meeting_transcriber.sh --ollama-model gemma-gen-8k
 ```
 
+Create the default `gemma-gen-8k` Ollama model locally:
+
+```bash
+cat > ~/Modelfile-gen-gemma <<'EOF'
+FROM gemma3:12b
+PARAMETER num_ctx 8192
+PARAMETER num_predict -1
+SYSTEM "You are a helpful assistant. Respond in plain conversational text. Avoid excessive bullet points, headers, and markdown formatting unless specifically asked."
+EOF
+
+ollama create gemma-gen-8k -f ~/Modelfile-gen-gemma
+```
+
+You can verify it with:
+
+```bash
+ollama show gemma-gen-8k
+```
+
+That custom model is based on `gemma3:12b` and overrides the generation context to `8192` tokens for the meeting-minutes pass.
+
 Disable the Ollama minutes pass:
 
 ```bash
